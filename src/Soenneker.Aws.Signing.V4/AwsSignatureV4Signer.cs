@@ -42,11 +42,30 @@ public sealed class AwsSignatureV4Signer : IAwsSignatureV4Signer
         (string canonicalHeaders, string signedHeaders) = BuildHeaders(host, request.Headers);
         List<KeyValuePair<string, string>> query = BuildSigningQuery(request, scope, timestamp, signedHeaders);
         string canonicalQuery = BuildCanonicalQuery(query);
-        var canonicalRequest =
-            $"{request.Method.Method.ToUpperInvariant()}\n{canonicalUri}\n{canonicalQuery}\n{canonicalHeaders}\n{signedHeaders}\n{request.PayloadHash}";
-        var stringToSign = $"{_algorithm}\n{timestamp}\n{scope}\n{Sha256Hex(canonicalRequest)}";
+        using var text = new PooledStringBuilder(stackalloc char[512]);
+        text.Append(request.Method.Method.ToUpperInvariant());
+        text.Append('\n');
+        text.Append(canonicalUri);
+        text.Append('\n');
+        text.Append(canonicalQuery);
+        text.Append('\n');
+        text.Append(canonicalHeaders);
+        text.Append('\n');
+        text.Append(signedHeaders);
+        text.Append('\n');
+        text.Append(request.PayloadHash);
+        string digest = _sha256.Hash(text.AsSpan());
+
+        text.Clear();
+        text.Append(_algorithm);
+        text.Append('\n');
+        text.Append(timestamp);
+        text.Append('\n');
+        text.Append(scope);
+        text.Append('\n');
+        text.Append(digest);
         string signature = CalculateSignature(request.Credentials.SecretAccessKey, date, request.Region,
-            request.Service, stringToSign);
+            request.Service, text.AsSpan());
 
         return
             $"{request.Endpoint.Scheme}://{request.Endpoint.Authority}{canonicalUri}?{canonicalQuery}&X-Amz-Signature={signature}";
@@ -113,30 +132,30 @@ public sealed class AwsSignatureV4Signer : IAwsSignatureV4Signer
     private static (string CanonicalHeaders, string SignedHeaders) BuildHeaders(string host,
         IReadOnlyDictionary<string, string>? headers)
     {
-        var values = new SortedDictionary<string, string>(StringComparer.Ordinal)
+        if (headers is not { Count: > 0 })
+            return ($"host:{host}\n", _hostHeader);
+
+        var values = new SortedList<string, string>(headers.Count + 1, StringComparer.Ordinal)
         {
             [_hostHeader] = host
         };
 
-        if (headers is not null)
+        foreach ((string name, string value) in headers)
         {
-            foreach ((string name, string value) in headers)
-            {
-                ArgumentException.ThrowIfNullOrWhiteSpace(name);
-                ArgumentNullException.ThrowIfNull(value);
+            ArgumentException.ThrowIfNullOrWhiteSpace(name);
+            ArgumentNullException.ThrowIfNull(value);
 
-                string normalizedName = name.Trim().ToLowerInvariant();
-                string normalizedValue = NormalizeHeaderValue(value);
+            string normalizedName = name.Trim().ToLowerInvariant();
+            string normalizedValue = NormalizeHeaderValue(value);
 
-                if (normalizedName == _hostHeader && !string.Equals(normalizedValue, host, StringComparison.Ordinal))
-                    throw new ArgumentException("The supplied host header does not match the endpoint.",
-                        nameof(headers));
+            if (normalizedName == _hostHeader && !string.Equals(normalizedValue, host, StringComparison.Ordinal))
+                throw new ArgumentException("The supplied host header does not match the endpoint.",
+                    nameof(headers));
 
-                values[normalizedName] = normalizedValue;
-            }
+            values[normalizedName] = normalizedValue;
         }
 
-        using var builder = new PooledStringBuilder();
+        using var builder = new PooledStringBuilder(stackalloc char[256]);
 
         foreach (KeyValuePair<string, string> pair in values)
         {
@@ -168,7 +187,7 @@ public sealed class AwsSignatureV4Signer : IAwsSignatureV4Signer
             return comparison != 0 ? comparison : StringComparer.Ordinal.Compare(left.Value, right.Value);
         });
 
-        using var builder = new PooledStringBuilder();
+        using var builder = new PooledStringBuilder(stackalloc char[256]);
 
         for (int i = 0; i < parameters.Count; i++)
         {
@@ -186,68 +205,59 @@ public sealed class AwsSignatureV4Signer : IAwsSignatureV4Signer
 
     private static string UriEncode(string value, bool encodeSlash)
     {
-        int maximumByteCount = Encoding.UTF8.GetMaxByteCount(value.Length);
-        byte[]? rented = null;
-        Span<byte> bytes = maximumByteCount <= 512
-            ? stackalloc byte[maximumByteCount]
-            : (rented = ArrayPool<byte>.Shared.Rent(maximumByteCount));
+        if (encodeSlash)
+            return Uri.EscapeDataString(value);
 
-        try
-        {
-            int byteCount = Encoding.UTF8.GetBytes(value, bytes);
-            using var builder = new PooledStringBuilder(byteCount);
-
-            foreach (byte valueByte in bytes[..byteCount])
-            {
-                var character = (char)valueByte;
-                bool isUnreserved = character is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '-'
-                    or '_' or '.' or '~';
-
-                if (isUnreserved || (!encodeSlash && character == '/'))
-                    builder.Append(character);
-                else
-                {
-                    builder.Append('%');
-                    const string hex = "0123456789ABCDEF";
-                    builder.Append(hex[valueByte >> 4]);
-                    builder.Append(hex[valueByte & 0xF]);
-                }
-            }
-
-            return builder.ToString();
-        }
-        finally
-        {
-            if (rented is not null)
-                ArrayPool<byte>.Shared.Return(rented);
-        }
+        // Most object keys need no escaping beyond their path separators.
+        if (!value.AsSpan().ContainsAnyExcept(_pathCharacters))
+            return value;
+        return Uri.EscapeDataString(value).Replace("%2F", "/", StringComparison.Ordinal);
     }
+
+    private static readonly SearchValues<char> _pathCharacters =
+        SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~/");
 
     private static string CalculateSignature(string secretAccessKey, string date, string region, string service,
-        string stringToSign)
+        ReadOnlySpan<char> stringToSign)
     {
-        byte[] rootKey = Encoding.UTF8.GetBytes($"AWS4{secretAccessKey}");
-        byte[] dateKey = HmacSha256(rootKey, date);
-        byte[] regionKey = HmacSha256(dateKey, region);
-        byte[] serviceKey = HmacSha256(regionKey, service);
-        byte[] signingKey = HmacSha256(serviceKey, _requestType);
-
+        int length = checked(4 + Encoding.UTF8.GetByteCount(secretAccessKey));
+        byte[]? rented = null;
+        Span<byte> root = length <= 256 ? stackalloc byte[length] : (rented = ArrayPool<byte>.Shared.Rent(length)).AsSpan(0, length);
+        Span<byte> first = stackalloc byte[SHA256.HashSizeInBytes];
+        Span<byte> second = stackalloc byte[SHA256.HashSizeInBytes];
         try
         {
-            return Convert.ToHexStringLower(HmacSha256(signingKey, stringToSign));
+            "AWS4"u8.CopyTo(root);
+            Encoding.UTF8.GetBytes(secretAccessKey, root[4..]);
+            HmacSha256(root, date, first);
+            HmacSha256(first, region, second);
+            HmacSha256(second, service, first);
+            HMACSHA256.HashData(first, "aws4_request"u8, second);
+            HmacSha256(second, stringToSign, first);
+            return Convert.ToHexStringLower(first);
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(rootKey);
-            CryptographicOperations.ZeroMemory(dateKey);
-            CryptographicOperations.ZeroMemory(regionKey);
-            CryptographicOperations.ZeroMemory(serviceKey);
-            CryptographicOperations.ZeroMemory(signingKey);
+            CryptographicOperations.ZeroMemory(first);
+            CryptographicOperations.ZeroMemory(second);
+            CryptographicOperations.ZeroMemory(root);
+            if (rented != null) ArrayPool<byte>.Shared.Return(rented);
         }
     }
 
-    private static string Sha256Hex(string value) => _sha256.Hash(value);
-
-    private static byte[] HmacSha256(byte[] key, string value) =>
-        HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(value));
+    private static void HmacSha256(ReadOnlySpan<byte> key, ReadOnlySpan<char> value, Span<byte> destination)
+    {
+        int capacity = value.Length <= 170 ? value.Length * 3 : Encoding.UTF8.GetByteCount(value);
+        byte[]? rented = null;
+        Span<byte> bytes = capacity <= 512 ? stackalloc byte[capacity] : (rented = ArrayPool<byte>.Shared.Rent(capacity));
+        try
+        {
+            int count = Encoding.UTF8.GetBytes(value, bytes);
+            HMACSHA256.HashData(key, bytes[..count], destination);
+        }
+        finally
+        {
+            if (rented != null) ArrayPool<byte>.Shared.Return(rented, clearArray: true);
+        }
+    }
 }
