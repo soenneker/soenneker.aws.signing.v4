@@ -40,8 +40,7 @@ public sealed class AwsSignatureV4Signer : IAwsSignatureV4Signer
         string canonicalUri = UriEncode(request.Path, request.EncodePathSlashes);
 
         (string canonicalHeaders, string signedHeaders) = BuildHeaders(host, request.Headers);
-        List<KeyValuePair<string, string>> query = BuildSigningQuery(request, scope, timestamp, signedHeaders);
-        string canonicalQuery = BuildCanonicalQuery(query);
+        string canonicalQuery = BuildCanonicalQuery(request, scope, timestamp, signedHeaders);
         using var text = new PooledStringBuilder(stackalloc char[512]);
         text.Append(request.Method.Method.ToUpperInvariant());
         text.Append('\n');
@@ -68,7 +67,7 @@ public sealed class AwsSignatureV4Signer : IAwsSignatureV4Signer
             request.Service, text.AsSpan());
 
         return
-            $"{request.Endpoint.Scheme}://{request.Endpoint.Authority}{canonicalUri}?{canonicalQuery}&X-Amz-Signature={signature}";
+            $"{request.Endpoint.Scheme}://{host}{canonicalUri}?{canonicalQuery}&X-Amz-Signature={signature}";
     }
 
     private static void Validate(AwsSignatureV4PresignRequest request)
@@ -109,26 +108,6 @@ public sealed class AwsSignatureV4Signer : IAwsSignatureV4Signer
         }
     }
 
-    private static List<KeyValuePair<string, string>> BuildSigningQuery(AwsSignatureV4PresignRequest request,
-        string scope, string timestamp, string signedHeaders)
-    {
-        var result = new List<KeyValuePair<string, string>>((request.QueryParameters?.Count ?? 0) + 6);
-
-        if (request.QueryParameters is not null)
-            result.AddRange(request.QueryParameters);
-        result.Add(new KeyValuePair<string, string>("X-Amz-Algorithm", _algorithm));
-        result.Add(new KeyValuePair<string, string>("X-Amz-Credential", $"{request.Credentials.AccessKeyId}/{scope}"));
-        result.Add(new KeyValuePair<string, string>("X-Amz-Date", timestamp));
-        result.Add(new KeyValuePair<string, string>("X-Amz-Expires",
-            ((long)request.Expires.TotalSeconds).ToString(CultureInfo.InvariantCulture)));
-        result.Add(new KeyValuePair<string, string>("X-Amz-SignedHeaders", signedHeaders));
-
-        if (!string.IsNullOrWhiteSpace(request.Credentials.SessionToken))
-            result.Add(new KeyValuePair<string, string>("X-Amz-Security-Token", request.Credentials.SessionToken));
-
-        return result;
-    }
-
     private static (string CanonicalHeaders, string SignedHeaders) BuildHeaders(string host,
         IReadOnlyDictionary<string, string>? headers)
     {
@@ -157,29 +136,94 @@ public sealed class AwsSignatureV4Signer : IAwsSignatureV4Signer
 
         using var builder = new PooledStringBuilder(stackalloc char[256]);
 
-        foreach (KeyValuePair<string, string> pair in values)
+        for (int i = 0; i < values.Count; i++)
         {
-            builder.Append(pair.Key);
+            builder.Append(values.GetKeyAtIndex(i));
             builder.Append(':');
-            builder.Append(pair.Value);
+            builder.Append(values.GetValueAtIndex(i));
             builder.Append('\n');
         }
 
         string canonicalHeaders = builder.ToString();
-        string signedHeaders = string.Join(';', values.Keys);
-        return (canonicalHeaders, signedHeaders);
+        builder.Clear();
+        builder.Append(values.GetKeyAtIndex(0));
+
+        for (int i = 1; i < values.Count; i++)
+        {
+            builder.Append(';');
+            builder.Append(values.GetKeyAtIndex(i));
+        }
+
+        return (canonicalHeaders, builder.ToString());
     }
 
-    private static string NormalizeHeaderValue(string value) =>
-        string.Join(' ', value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
-
-    private static string BuildCanonicalQuery(List<KeyValuePair<string, string>> parameters)
+    private static string NormalizeHeaderValue(string value)
     {
-        for (int i = 0; i < parameters.Count; i++)
+        ReadOnlySpan<char> trimmed = value.AsSpan().Trim();
+
+        // Trimming guarantees the first character is not whitespace.
+        for (int i = 1; i < trimmed.Length; i++)
         {
-            KeyValuePair<string, string> pair = parameters[i];
-            parameters[i] = new KeyValuePair<string, string>(UriEncode(pair.Key, true), UriEncode(pair.Value, true));
+            char ch = trimmed[i];
+            if (!char.IsWhiteSpace(ch) || (ch == ' ' && trimmed[i - 1] != ' '))
+                continue;
+
+            using var builder = new PooledStringBuilder(stackalloc char[256]);
+            builder.Append(trimmed[..i]);
+            bool space = trimmed[i - 1] == ' ';
+
+            foreach (char current in trimmed[i..])
+            {
+                if (char.IsWhiteSpace(current))
+                {
+                    if (!space)
+                        builder.Append(' ');
+
+                    space = true;
+                }
+                else
+                {
+                    builder.Append(current);
+                    space = false;
+                }
+            }
+
+            return builder.ToString();
         }
+
+        return trimmed.Length == value.Length ? value : trimmed.ToString();
+    }
+
+    private static string BuildCanonicalQuery(AwsSignatureV4PresignRequest request, string scope, string timestamp, string signedHeaders)
+    {
+        string credential = Uri.EscapeDataString($"{request.Credentials.AccessKeyId}/{scope}");
+        string? token = request.Credentials.SessionToken;
+        string? encodedToken = string.IsNullOrWhiteSpace(token) ? null : Uri.EscapeDataString(token);
+        string encodedHeaders = Uri.EscapeDataString(signedHeaders);
+        long expires = (long)request.Expires.TotalSeconds;
+
+        // The standard parameters are already in ordinal order.
+        if (request.QueryParameters is not { Count: > 0 } extra)
+        {
+            const string tokenKey = "&X-Amz-Security-Token=";
+            return string.Create(CultureInfo.InvariantCulture,
+                $"X-Amz-Algorithm={_algorithm}&X-Amz-Credential={credential}&X-Amz-Date={timestamp}&X-Amz-Expires={expires}{(encodedToken is null ? null : tokenKey)}{encodedToken}&X-Amz-SignedHeaders={encodedHeaders}");
+        }
+
+        var parameters = new List<KeyValuePair<string, string>>(extra.Count + (encodedToken is null ? 5 : 6))
+        {
+            new("X-Amz-Algorithm", _algorithm),
+            new("X-Amz-Credential", credential),
+            new("X-Amz-Date", timestamp),
+            new("X-Amz-Expires", expires.ToString(CultureInfo.InvariantCulture)),
+            new("X-Amz-SignedHeaders", encodedHeaders)
+        };
+
+        if (encodedToken is not null)
+            parameters.Add(new("X-Amz-Security-Token", encodedToken));
+
+        foreach ((string key, string value) in extra)
+            parameters.Add(new(Uri.EscapeDataString(key), Uri.EscapeDataString(value)));
 
         parameters.Sort(static (left, right) =>
         {
