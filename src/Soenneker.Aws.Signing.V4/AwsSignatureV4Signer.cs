@@ -33,13 +33,13 @@ public sealed class AwsSignatureV4Signer : IAwsSignatureV4Signer
         Validate(request);
 
         DateTimeOffset signingTime = request.SigningTime?.ToUniversalTime() ?? DateTimeOffset.UtcNow;
-        var date = signingTime.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
         var timestamp = signingTime.ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture);
+        ReadOnlySpan<char> date = timestamp.AsSpan(0, 8);
         var scope = $"{date}/{request.Region}/{request.Service}/{_requestType}";
         string host = request.Endpoint.Authority;
         string canonicalUri = UriEncode(request.Path, request.EncodePathSlashes);
 
-        (string canonicalHeaders, string signedHeaders) = BuildHeaders(host, request.Headers);
+        (string? canonicalHeaders, string signedHeaders) = BuildHeaders(host, request.Headers);
         string canonicalQuery = BuildCanonicalQuery(request, scope, timestamp, signedHeaders);
         using var text = new PooledStringBuilder(stackalloc char[512]);
         text.Append(request.Method.Method.ToUpperInvariant());
@@ -48,7 +48,14 @@ public sealed class AwsSignatureV4Signer : IAwsSignatureV4Signer
         text.Append('\n');
         text.Append(canonicalQuery);
         text.Append('\n');
-        text.Append(canonicalHeaders);
+        if (canonicalHeaders is null)
+        {
+            text.Append("host:");
+            text.Append(host);
+            text.Append('\n');
+        }
+        else
+            text.Append(canonicalHeaders);
         text.Append('\n');
         text.Append(signedHeaders);
         text.Append('\n');
@@ -108,11 +115,11 @@ public sealed class AwsSignatureV4Signer : IAwsSignatureV4Signer
         }
     }
 
-    private static (string CanonicalHeaders, string SignedHeaders) BuildHeaders(string host,
+    private static (string? CanonicalHeaders, string SignedHeaders) BuildHeaders(string host,
         IReadOnlyDictionary<string, string>? headers)
     {
         if (headers is not { Count: > 0 })
-            return ($"host:{host}\n", _hostHeader);
+            return (null, _hostHeader);
 
         var values = new SortedList<string, string>(headers.Count + 1, StringComparer.Ordinal)
         {
@@ -261,7 +268,7 @@ public sealed class AwsSignatureV4Signer : IAwsSignatureV4Signer
     private static readonly SearchValues<char> _pathCharacters =
         SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~/");
 
-    private static string CalculateSignature(string secretAccessKey, string date, string region, string service,
+    private static string CalculateSignature(string secretAccessKey, ReadOnlySpan<char> date, string region, string service,
         ReadOnlySpan<char> stringToSign)
     {
         int length = checked(4 + Encoding.UTF8.GetByteCount(secretAccessKey));
